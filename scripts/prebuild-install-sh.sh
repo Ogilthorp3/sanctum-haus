@@ -15,11 +15,25 @@
 # Cloudflare deploy then uses the committed bytes.
 set -euo pipefail
 
-PIN_TAG="${SANCTUM_INSTALL_PIN_TAG:-v1.0.0-rc1}"
+PIN_TAG="${SANCTUM_INSTALL_PIN_TAG:-}"
 REPO="Ogilthorp3/sanctum-family-pass"
 PUBLIC_DIR="$(cd "$(dirname "$0")/.." && pwd)/public"
 
 mkdir -p "$PUBLIC_DIR"
+
+verify_committed() {
+  if [ -f "$PUBLIC_DIR/install.sh" ] && [ -f "$PUBLIC_DIR/install.sh.sha256" ]; then
+    (cd "$PUBLIC_DIR" && shasum -a 256 -c install.sh.sha256 >/dev/null)
+  fi
+}
+
+# Committed public/install.sh + .sha256 are the source of truth unless an explicit
+# SANCTUM_INSTALL_PIN_TAG is requested to pull a newly cut sanctum-family-pass tag.
+if [ -z "$PIN_TAG" ]; then
+  verify_committed
+  echo "[prebuild] verified committed install.sh sha256 (set SANCTUM_INSTALL_PIN_TAG=<tag> to refresh from $REPO)"
+  exit 0
+fi
 
 # Skip refresh if gh CLI is missing or unauthenticated (Cloudflare Pages, CI without GH_TOKEN, etc.)
 if ! command -v gh >/dev/null 2>&1; then

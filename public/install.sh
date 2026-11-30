@@ -72,16 +72,15 @@ log "What this installer will do:"
 cat <<PLAN
   1. Check prerequisites (macOS >=14 arm64, >=16GB RAM, brew, Firewalla reachable)
   2. Install/verify socket_vmnet at /opt/socket_vmnet (root-owned)
-  3. Install Lima >=$LIMA_VERSION_MIN via brew
+  3. Install Lima >=$LIMA_VERSION_MIN via brew + validated 0440 /etc/sudoers.d/lima
   3.5. Install pyyaml (sanctum CLI config reads need it)
-  4. Install /etc/sudoers.d/sanctum-vmnet (one-time sudo)
-  5. Clone sanctum-runtime, sanctum-screen-time, sanctum-family-pass to $SANCTUM_OPT
-  6. Generate sops age keypair at ~/.config/sops/age/keys.txt
-  7. Write $SANCTUM_HOME/sanctum.yaml stub, open in editor
-  8. Boot Lima 'openclaw-staging' VM
-  9. Register LaunchAgents
+  4. Clone sanctum-runtime, sanctum-screen-time, sanctum-family-pass to $SANCTUM_OPT
+  5. Generate sops age keypair at ~/.config/sops/age/keys.txt
+  6. Write $SANCTUM_HOME/sanctum.yaml stub, open in editor
+  7. Boot Lima 'openclaw-staging' VM
+  8. Register LaunchAgents (pilot subset, with path rewrite)
   8.5. Rebrand PWA assets to haushold.name from sanctum.yaml
-  10. Run 'sanctum self-test' (must pass >=95% probes)
+  9. Run 'sanctum self-test' (must pass >=95% probes)
 PLAN
 
 if ! confirm "Continue?"; then
@@ -122,21 +121,34 @@ else
   run "sudo chown -R root:wheel /opt/socket_vmnet"
 fi
 
-# Sudoers for Lima
-if [ -f /etc/sudoers.d/lima ]; then
-  log "  /etc/sudoers.d/lima already present [ok]"
-else
-  log "  generating Lima sudoers entry"
-  run "limactl sudoers > /tmp/lima.sudoers"
-  run "sudo install -o root -m 0644 /tmp/lima.sudoers /etc/sudoers.d/lima"
-fi
-
 # --- Step 3: Lima ---
 log "=== Step 3: Lima ==="
 if command -v limactl >/dev/null 2>&1; then
   log "  $(limactl --version 2>&1 | head -1) already installed [ok]"
 else
   run "brew install lima"
+fi
+
+# Sudoers for Lima (staged via mktemp 0600, validated with visudo -cf, installed 0440 root:wheel)
+if [ -f /etc/sudoers.d/lima ]; then
+  log "  /etc/sudoers.d/lima already present [ok]"
+else
+  log "  generating and validating Lima sudoers entry"
+  if [ "$DRY_RUN" -eq 1 ]; then
+    echo "  would stage limactl sudoers via mktemp, verify with visudo -cf, and install 0440 /etc/sudoers.d/lima"
+  else
+    tmp_sudoers=$(umask 077 && mktemp "${TMPDIR:-/tmp}/lima.sudoers.XXXXXXXXXX")
+    if ! limactl sudoers > "$tmp_sudoers" || [ ! -s "$tmp_sudoers" ]; then
+      rm -f "$tmp_sudoers"
+      die "limactl sudoers failed to produce output"
+    fi
+    if ! sudo /usr/sbin/visudo -cf "$tmp_sudoers" >/dev/null; then
+      rm -f "$tmp_sudoers"
+      die "limactl sudoers failed visudo -cf validation; refusing to touch /etc/sudoers.d/lima"
+    fi
+    sudo install -o root -g wheel -m 0440 "$tmp_sudoers" /etc/sudoers.d/lima
+    rm -f "$tmp_sudoers"
+  fi
 fi
 
 # --- Step 3.5: pyyaml (for sanctum CLI config reads) ---
@@ -298,8 +310,34 @@ PY
   if [ "$DRY_RUN" -eq 1 ]; then
     log "  would rewrite Manoir Nepveu -> $HAUSHOLD_NAME in $PWA_DIR/index.html + manifest.json"
   else
-    sed -i '' "s/Manoir Nepveu/$HAUSHOLD_NAME/g" "$PWA_DIR/index.html" 2>/dev/null || true
-    sed -i '' "s/Manoir Nepveu/$HAUSHOLD_NAME/g" "$PWA_DIR/manifest.json" 2>/dev/null || true
+    python3 - "$PWA_DIR" "$HAUSHOLD_NAME" <<'PY'
+import html, json, pathlib, sys
+
+pwa_dir = pathlib.Path(sys.argv[1])
+brand = sys.argv[2]
+
+idx = pwa_dir / "index.html"
+if idx.is_file() and not idx.is_symlink():
+    safe_html = html.escape(brand, quote=True)
+    idx.write_text(idx.read_text(encoding="utf-8").replace("Manoir Nepveu", safe_html), encoding="utf-8")
+
+mf = pwa_dir / "manifest.json"
+if mf.is_file() and not mf.is_symlink():
+    raw = mf.read_text(encoding="utf-8")
+    try:
+        data = json.loads(raw)
+        def _rw(v):
+            if isinstance(v, str):
+                return v.replace("Manoir Nepveu", brand)
+            if isinstance(v, list):
+                return [_rw(x) for x in v]
+            if isinstance(v, dict):
+                return {k: _rw(val) for k, val in v.items()}
+            return v
+        mf.write_text(json.dumps(_rw(data), indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    except ValueError:
+        pass
+PY
     log "  [ok] PWA assets rebranded"
   fi
 else
